@@ -10,10 +10,15 @@ to the time limit T. At the end of second t, the state of a run is:
 - the best state from the time unsatisfiability is proven onward,
 - 1 for a satisfaction instance, from the time it is solved onward.
 
-The score of configuration A against configuration B on one instance is the
-fraction of seconds 1..T in which A has the better state. Seconds in which the
-states are equal (including both without a solution) give 1/2 to each. So the
-two scores for a pair on one instance always sum to 1.
+A run finishes when it proves optimality or unsatisfiability, or when it
+solves a satisfaction instance. A run that does not finish (also one that ends
+with an error) ends at T. The score of configuration A against configuration B
+on one instance is the fraction of seconds 1..H in which A has the better state,
+where H is the second in which the later of the two runs finishes. After H, both
+runs are in their final states, so the seconds up to T would only dilute the
+difference. Seconds in which the states are equal (including both without a
+solution) give 1/2 to each. So the two scores for a pair on one instance always
+sum to 1.
 
 Times are quantized to whole seconds: an event at x seconds counts from second
 max(1, floor(x)) onward.
@@ -58,6 +63,20 @@ def infer_time_limit(stats: pd.DataFrame) -> int:
     return max(1, math.ceil(times.max()))
 
 
+def finish_time(method: str, status: Status, time: float, time_limit: int) -> int:
+    """The second from which a run is in its final state.
+
+    This is the quantized time of a run that finishes (see the module
+    documentation), and the time limit for any other run.
+    """
+    if pd.isna(time):
+        return time_limit
+    finished = status in INFEASIBLE or (
+        status in SOLVED if method == "satisfy" else status in PROVED
+    )
+    return min(time_limit, int(qtime(time))) if finished else time_limit
+
+
 def run_state(
     method: str,
     status: Status,
@@ -97,9 +116,9 @@ def run_state(
     return row
 
 
-def lead_fraction(a: np.ndarray, b: np.ndarray) -> float:
-    """Fraction of seconds 1..T in which state row a leads state row b (ties 1/2)."""
-    a, b = a[1:], b[1:]
+def lead_fraction(a: np.ndarray, b: np.ndarray, horizon: int) -> float:
+    """Fraction of seconds 1..horizon in which state row a leads state row b (ties 1/2)."""
+    a, b = a[1 : horizon + 1], b[1 : horizon + 1]
     return float(np.mean((a > b) + 0.5 * (a == b)))
 
 
@@ -120,6 +139,7 @@ class TimeInLead:
             for key, grp in objs.groupby(["configuration"] + INSTANCE_KEYS)
         }
         self._states: dict = {}
+        self._finish: dict = {}
         for instance, inst_df in stats.groupby(INSTANCE_KEYS):
             methods = inst_df["method"].dropna()
             method = methods.iloc[0] if not methods.empty else "satisfy"
@@ -133,9 +153,11 @@ class TimeInLead:
                     )
                 times, vals = self._traces.get(key, (np.array([]), np.array([])))
                 obj = run.get("objective", None)
+                status = Status.from_str(run["status"])
+                self._finish[key] = finish_time(method, status, run["time"], time_limit)
                 self._states[key] = run_state(
                     method,
-                    Status.from_str(run["status"]),
+                    status,
                     run["time"],
                     None if pd.isna(obj) else float(obj),
                     times,
@@ -150,11 +172,14 @@ class TimeInLead:
         """
         score = other_score = 0.0
         for instance in df[INSTANCE_KEYS].drop_duplicates().itertuples(index=False):
-            a = self._states.get((conf,) + tuple(instance))
-            b = self._states.get((other_conf,) + tuple(instance))
+            key_a = (conf,) + tuple(instance)
+            key_b = (other_conf,) + tuple(instance)
+            a = self._states.get(key_a)
+            b = self._states.get(key_b)
             if a is None or b is None:
                 continue
-            lead = lead_fraction(a, b)
+            horizon = max(self._finish[key_a], self._finish[key_b])
+            lead = lead_fraction(a, b, horizon)
             score += lead
             other_score += 1.0 - lead
         return score, other_score
